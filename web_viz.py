@@ -408,7 +408,8 @@ function drawOverlay(detections, targetAngle) {
   cc.strokeStyle = 'rgba(255,60,0,0.6)'; cc.lineWidth = 1.5;
   cc.beginPath(); cc.moveTo(CAM_DST/2, 0); cc.lineTo(cx, CAM_DST); cc.stroke();
   detections.forEach(d => {
-    const isTarget = d.label === followTarget;
+    // the one the robot follows (Camera._choose_target); others yellow, even of the same kind
+    const isTarget = d.followed === true;
     cc.strokeStyle = isTarget ? '#00ff00' : '#ffff00';
     cc.lineWidth   = isTarget ? 2.5 : 1.5;
     cc.strokeRect(d.x * CAM_SCALE, d.y * CAM_SCALE, d.w * CAM_SCALE, d.h * CAM_SCALE);
