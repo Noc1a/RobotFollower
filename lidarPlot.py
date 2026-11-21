@@ -4,7 +4,8 @@ from matplotlib.animation import FuncAnimation
 from rplidar import RPLidar
 import itertools
 
-PORT_NAME = '/dev/ttyUSB0' # Adapte selon ton port
+from navigation.robot_profile import load_profile
+PORT_NAME = load_profile().lidar_port or '/dev/ttyUSB0'    # robot_profile.json
 D_MAX = 4000 
 
 def run_visualizer():

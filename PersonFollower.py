@@ -1,140 +1,98 @@
-from abc import abstractmethod
-from math import cos, sin
-import math
 import os
+import signal
 import sys
 import threading
-sys.path.append(os.path.join("PiStorms/sys"))
-sys.path.append(os.path.join("PiStorms/navigation"))
-from PiStorms import PiStorms
-from MsDevices import AbsoluteIMU
 import time
-from sensor_thread import Button, Camera, Lidar, RobotState, Odometry, IR
-from two_wheels_driver import Driver
+
+from pistorms import PiStorms
+from pistorms.devices import AbsoluteIMU
+from navigation.drive_base import DriveBase
+from navigation.robot_profile import load_profile
+from navigation.sensor_thread import Button, Camera, Lidar, Odometry, Slam
+from navigation.robot_state import RobotState
+from navigation.controllers import ManualController, FollowObjectController, GoHomeController
+from navigation.slam import SCREEN_HEIGHT, SCREEN_WIDTH, show_map_on_screen
 import web_viz
 
-WHEEL_DIAMETER = 0.0942  # diamètre de ta roue en mètres
-WHEEL_BASE     = 0.17    # entraxe des roues en mètres
+LOOP_DELAY     = 0.05     # s — ~20 Hz dispatch
+SCREEN_MAP_PERIOD = 2.0   # s between two SLAM map pictures on the robot's screen
 
 
-def apply_min_speed(speed, min_speed):
-    if 0 < speed < min_speed: return min_speed
-    if -min_speed < speed < 0: return -min_speed
-    return speed
-
-def scale_motors(left, right, max_motor):
-    """Préserve le ratio gauche/droite en normalisant si nécessaire"""
-    max_val = max(abs(left), abs(right))
-    if max_val > max_motor:
-        factor = max_motor / max_val
-        left  *= factor
-        right *= factor
-    return left, right
-
-
-def ramp_toward(current, target, max_step):
-    print(f"current speed: {current}")
-    """Avance current vers target d'au plus max_step."""
-    delta = target - current
-    if abs(delta) <= max_step:
-        return target
-    return current + math.copysign(max_step, delta)
+def show_slam_map(state: RobotState, psm: PiStorms) -> None:
+    """Thread: the SLAM map on the robot's screen, every SCREEN_MAP_PERIOD."""
+    while state.running:
+        if state.slam is not None and state.slam.trail:
+            try:
+                show_map_on_screen(psm.screen, state.slam.map_image(SCREEN_WIDTH, SCREEN_HEIGHT))
+            except Exception as e:
+                print(f"Screen map error: {e!r}")
+        time.sleep(SCREEN_MAP_PERIOD)
 
 
 if __name__ == '__main__':
+    # `kill` / `systemctl stop` send SIGTERM, which by default ends Python
+    # without running `finally` — the motors would keep their last speed.
+    # Turn it into SystemExit so the cleanup below brakes them.
+    signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(0))
+
+    # Wheels, ports and sensor mounting of this model: robot_profile.json
+    # (written by tests/calibrateSensors.py)
+    profile = load_profile()
     psm = PiStorms()
-    psm.led(1,0,0,0)  # Blue LED to indicate the program is running
-    robot_state = RobotState(running = True)
+    psm.led(1, 0, 0, 0)
+    drive = DriveBase(psm, profile)
+    robot_state = RobotState(running=True)
 
     web_viz.start(robot_state)
 
-    imu = AbsoluteIMU(psm.BBS2)
-    odometry = Odometry(robot_state, imu, psm.BAM1, psm.BAM2, WHEEL_DIAMETER, WHEEL_BASE)
-    sensors = [Camera(robot_state), Lidar(robot_state), odometry, Button(robot_state, psm)]
-    sensorThreads = [threading.Thread(target=sensor.run) for sensor in sensors]
+    imu = AbsoluteIMU(profile.imu_sensor_port(psm))
+    odometry = Odometry(robot_state, imu, drive)
+    # --record: keep every scan for tests/testSlam.py (saved when the program ends)
+    record_slam = '--record' in sys.argv
+    slam = Slam(robot_state, record=record_slam)
+    sensors = [Camera(robot_state), Lidar(robot_state), odometry, slam, Button(robot_state, psm)]
+    sensorThreads = [threading.Thread(target=s.run, daemon=True) for s in sensors]
+    sensorThreads.append(threading.Thread(target=show_slam_map, args=(robot_state, psm), daemon=True))
     for t in sensorThreads:
         t.start()
 
-    
-    # to reset the motors' internal target position to their current position, preventing weird jumps on the first setSpeed() call
-    psm.BAM1.runDegs(0)
-    psm.BAM2.runDegs(0)
+    # reset motor target to current position to avoid jumps on first setSpeed
 
-# Tuning parameters
-    kp_turn = 0.2
-    kp_dist = 2.5
-    min_speed = 3
-    max_turn = 40
-    max_base = 40
-    max_motor = 50
-    max_step_acc = 2
-    max_step_dec = 4
-    max_step_turn = 6   # réponse angulaire plus vive que la translation
 
-    # Dead zones to prevent jitter
-    dead_zone_x = 5
-    dead_zone_dist = 5
-    loop_delay = 0.05
-    moving = False
-    distance_error = 0.0
-    current_base = 0.0
-    current_turn = 0.0
+    controllers = {
+        RobotState.MODE_MANUAL: ManualController(robot_state, drive),
+        RobotState.MODE_FOLLOW: FollowObjectController(robot_state, drive),
+        RobotState.MODE_HOME:   GoHomeController(robot_state, drive),
+    }
+    current_mode = None
+
+
+
 
     try:
-        # Wait for the first pose to be detected
-        while robot_state.running and robot_state.targetPose.pose_timestamp is None:
-            time.sleep(loop_delay)
-
         while robot_state.running:
-            x_error = robot_state.targetPose.x
+            mode = robot_state.mode
+            if mode != current_mode:
+                if current_mode is not None:
+                    controllers[current_mode].stop()
+                current_mode = mode
+            controllers[current_mode].step()
+            time.sleep(LOOP_DELAY)
 
-            if robot_state.frontObstacleDistance is not None:
-                distance_error = robot_state.frontObstacleDistance * 0.1 - 50
-            elif robot_state.targetDistance is not None:
-                distance_error = robot_state.targetDistance * 0.1 - 80
-
-            target_base = max(-max_base, min(max_base, distance_error * kp_dist))
-            target_turn = max(-max_turn, min(max_turn, x_error * kp_turn))
-
-            if abs(x_error) > dead_zone_x or abs(distance_error) > dead_zone_dist:
-                current_base = ramp_toward(current_base, target_base, max_step_acc)
-                current_turn = ramp_toward(current_turn, target_turn, max_step_turn)
-
-                left  = current_base + current_turn
-                right = current_base - current_turn
-                left, right = scale_motors(left, right, max_motor)
-                left  = apply_min_speed(left,  min_speed)
-                right = apply_min_speed(right, min_speed)
-
-                psm.BAM1.setSpeed(-int(left))
-                psm.BAM2.setSpeed(-int(right))
-                moving = True
-            elif moving:
-                current_base = ramp_toward(current_base, 0.0, max_step_dec)
-                current_turn = ramp_toward(current_turn, 0.0, max_step_dec)
-
-                left  = current_base + current_turn
-                right = current_base - current_turn
-
-                if abs(left) < 1 and abs(right) < 1:
-                    psm.BAM1.brakeSync()
-                    current_base = current_turn = 0.0
-                    moving = False
-                else:
-                    psm.BAM1.setSpeed(-int(left))
-                    psm.BAM2.setSpeed(-int(right))
-
-            print(f"x_error: {x_error:.2f}, dist_error: {distance_error:.2f} → base:{current_base:.1f} turn:{current_turn:.1f}")
-            time.sleep(loop_delay)
             
+
     except KeyboardInterrupt:
-        robot_state.running = False   
-        print("KeyboardInterrupt ...")     
-
-    for t in sensorThreads:
-        t.join()
-    psm.BAM1.brakeSync()
-
-    print("Exiting program.")
-
-    
+        print("KeyboardInterrupt ...")
+    finally:
+        robot_state.running = False
+        if current_mode is not None:
+            controllers[current_mode].stop()
+        # End of the program (STOP button, Ctrl+C): a safety stop, at once
+        drive.brake(acceleration=None)
+        for t in sensorThreads:
+            t.join(timeout=2.0)
+        if record_slam:
+            runs_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'tests', 'slam_runs')
+            os.makedirs(runs_dir, exist_ok=True)
+            slam.save_recording(os.path.join(runs_dir, f"live_{time.strftime('%Y%m%d_%H%M%S')}.json"))
+        print("Exiting program.")

@@ -2,7 +2,8 @@ import pygame
 import math
 from rplidar import RPLidar
 
-PORT_NAME = '/dev/ttyUSB0'
+from navigation.robot_profile import load_profile
+PORT_NAME = load_profile().lidar_port or '/dev/ttyUSB0'    # robot_profile.json
 WIDTH, HEIGHT = 700, 700
 CX, CY = WIDTH // 2, HEIGHT // 2
 MAX_DIST = 8000       # mm affichés au bord

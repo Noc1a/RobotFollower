@@ -4,14 +4,12 @@ import math
 import os
 import sys
 import threading
-sys.path.append(os.path.join("PiStorms/sys"))
-sys.path.append(os.path.join("PiStorms/navigation"))
-from PiStorms import PiStorms
+from pistorms import PiStorms
 import time
-from sensor_thread import Button, Camera, Lidar, RobotState, Odometry, IR
-from two_wheels_driver import Driver
+from navigation.sensor_thread import Button, Camera, Lidar, RobotState, Odometry, IR
+from navigation.drive_base import DriveBase
+from navigation.two_wheels_driver import Driver
 
-WHEEL_DIAMETER = 0.0942  # diamètre de ta roue en mètres
 
 
 def apply_min_speed(speed, min_speed):
@@ -41,21 +39,23 @@ def ramp_toward(current, target, max_step):
 if __name__ == '__main__':
     psm = PiStorms()
     psm.led(1,0,0,0)  # Blue LED to indicate the program is running
+    drive = DriveBase(psm)      # wheels of this model: robot_profile.json
 
 
     try:
 
-        psm.BAM1.runDegs(0)
-        psm.BAM2.runDegs(0)
-        psm.BAM1.setSpeed(-int(10))
-        psm.BAM2.setSpeed(-int(10))
+        # both wheels forward at 10 %, started together, without a ramp:
+        # this test is about how the motors start
+        drive.left.runDegs(0)
+        drive.right.runDegs(0)
+        drive.forward(10, acceleration=None)
         time.sleep(2)
 
 
     except KeyboardInterrupt:
         print("KeyboardInterrupt ...")     
     
-    psm.BAM1.brakeSync()
+    drive.brake(acceleration=None)
 
     print("Exiting program.")
 

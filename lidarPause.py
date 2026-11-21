@@ -1,8 +1,8 @@
 from rplidar import RPLidar
 import time
 
-# Remplace par '/dev/tty.usbserial-XXXX' sur Mac ou '/dev/ttyUSB0' sur Pi
-PORT_NAME = '/dev/ttyUSB0' 
+from navigation.robot_profile import load_profile
+PORT_NAME = load_profile().lidar_port or '/dev/ttyUSB0'    # robot_profile.json
 
 def run_lidar():
     lidar = RPLidar(PORT_NAME)

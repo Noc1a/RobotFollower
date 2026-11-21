@@ -7,26 +7,27 @@ import threading
 from turtle import left, right
 from turtle import left
 import numpy as np
-sys.path.append(os.path.join("PiStorms/sys"))
-sys.path.append(os.path.join("PiStorms/navigation"))
-from MsDevices import AbsoluteIMU
-from PiStorms import PiStorms
+from pistorms.devices import AbsoluteIMU
+from pistorms import PiStorms
 import time
-from sensor_thread import Button, Camera, RobotState, Odometry, IR
-from two_wheels_driver import Driver
+from navigation.sensor_thread import Button, Camera, RobotState, Odometry, IR
+from navigation.drive_base import DriveBase
+from navigation.robot_profile import load_profile
+from navigation.two_wheels_driver import Driver
 
 
-WHEEL_DIAMETER = 0.0942  # diamètre de ta roue en mètres
-WHEEL_BASE     = 0.17    # entraxe des roues en mètres
 
 
 
 if __name__ == '__main__':
+    # Wheels, ports and sensor mounting of this model: robot_profile.json
+    profile = load_profile()
     psm = PiStorms()
+    drive = DriveBase(psm, profile)
     robot_state = RobotState(running = True)
-    imu = AbsoluteIMU(psm.BBS2)
+    imu = AbsoluteIMU(profile.imu_sensor_port(psm))
 
-    sensors = [Odometry(robot_state, imu, psm.BAM1, psm.BAM2, WHEEL_DIAMETER, WHEEL_BASE), Button(robot_state, psm)]
+    sensors = [Odometry(robot_state, imu, drive), Button(robot_state, psm)]
     sensorThreads = [threading.Thread(target=sensor.run) for sensor in sensors]
     for t in sensorThreads:
         t.start()
@@ -37,9 +38,9 @@ if __name__ == '__main__':
             #print(f"Pose: x={robot_state.pose.x:.2f} m, y={robot_state.pose.y:.2f} m, angle={math.degrees(robot_state.pose.angle_rad):.1f}°")
             time.sleep(0.1)
 
-        # psm.BAM1.setSpeedSync(-20)
+        # drive.forward(20)
         # time.sleep(2)
-        # psm.BAM1.brakeSync()
+        # drive.brake()
         # print(robot_state.pose.x, robot_state.pose.y, math.degrees(robot_state.pose.angle_rad))
 
 
@@ -49,7 +50,7 @@ if __name__ == '__main__':
 
     for t in sensorThreads:
         t.join()
-    psm.BAM1.brakeSync()
+    drive.brake(acceleration=None)
 
     print("Exiting program.")
 
