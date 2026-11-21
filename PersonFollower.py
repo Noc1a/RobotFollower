@@ -10,7 +10,7 @@ from navigation.drive_base import DriveBase
 from navigation.robot_profile import load_profile
 from navigation.sensor_thread import Button, Camera, Lidar, Odometry, Slam
 from navigation.robot_state import RobotState
-from navigation.controllers import ManualController, FollowObjectController, GoHomeController
+from navigation.controllers import FollowObjectController, GoHomeController, ManualController, NavigateController
 from navigation.slam import SCREEN_HEIGHT, SCREEN_WIDTH, show_map_on_screen
 import web_viz
 
@@ -23,7 +23,9 @@ def show_slam_map(state: RobotState, psm: PiStorms) -> None:
     while state.running:
         if state.slam is not None and state.slam.trail:
             try:
-                show_map_on_screen(psm.screen, state.slam.map_image(SCREEN_WIDTH, SCREEN_HEIGHT))
+                goal = None if state.nav_goal is None else state.nav_goal[:2]
+                picture = state.slam.map_image(SCREEN_WIDTH, SCREEN_HEIGHT, path=state.nav_path, goal=goal)
+                show_map_on_screen(psm.screen, picture)
             except Exception as e:
                 print(f"Screen map error: {e!r}")
         time.sleep(SCREEN_MAP_PERIOD)
@@ -36,7 +38,7 @@ if __name__ == '__main__':
     signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(0))
 
     # Wheels, ports and sensor mounting of this model: robot_profile.json
-    # (written by tests/calibrateSensors.py)
+    # (written by python3 -m navigation.calibration)
     profile = load_profile()
     psm = PiStorms()
     psm.led(1, 0, 0, 0)
@@ -63,6 +65,7 @@ if __name__ == '__main__':
         RobotState.MODE_MANUAL: ManualController(robot_state, drive),
         RobotState.MODE_FOLLOW: FollowObjectController(robot_state, drive),
         RobotState.MODE_HOME:   GoHomeController(robot_state, drive),
+        RobotState.MODE_GOTO:   NavigateController(robot_state, drive),
     }
     current_mode = None
 

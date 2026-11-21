@@ -1,14 +1,18 @@
 """
 Web visualization + control server.
 - LiDAR polar plot + MJPEG camera feed are always visible.
-- Top bar: mode radio (Manual / Follow / Home) + STOP button.
-- Mode sub-panel: arrows+slider (Manual), label dropdown (Follow), GO HOME (Home).
+- Top bar: mode radio (Manual / Follow / Home / Go To) + STOP button.
+- Mode sub-panel: arrows+slider (Manual), label dropdown (Follow), GO HOME (Home),
+  "click on the SLAM map" (Go To). A click on the SLAM map is a goal for the
+  navigation (NavigateController): the robot plans its way there and goes.
 Endpoints:
   GET  /                 → HTML UI
   GET  /api/state        → telemetry + control state
   GET  /stream           → MJPEG camera
   POST /api/stop         → kill running flag
-  POST /api/mode         → {'mode': 'manual'|'follow'|'home'}
+  GET  /api/slam_map.png → SLAM map; header X-Map-View: [left, top, scale] of this picture
+  POST /api/mode         → {'mode': 'manual'|'follow'|'home'|'goto'}
+  POST /api/goto         → {'column', 'row', 'view'}: a click on a map picture, with its X-Map-View
   POST /api/manual       → {'fwd': -1..1, 'turn': -1..1, 'speed': 0..100}
   POST /api/follow_target→ {'target': '<coco label>'}
 """
@@ -55,13 +59,11 @@ class _Handler(BaseHTTPRequestHandler):
         elif self.path == '/api/mode':
             body = self._read_json()
             mode = body.get('mode')
-            if _state is not None and mode in ('manual', 'follow', 'home'):
-                _state.mode = mode
-                # release manual command when leaving manual mode
-                if mode != 'manual':
-                    _state.manual_cmd = {'fwd': 0.0, 'turn': 0.0,
-                                         'speed': _state.manual_cmd.get('speed', 30)}
+            if _state is not None and mode in ('manual', 'follow', 'home', 'goto'):
+                _set_mode(mode)
             self._send_json({'ok': True, 'mode': getattr(_state, 'mode', None)})
+        elif self.path == '/api/goto':
+            self._goto(self._read_json())
         elif self.path == '/api/manual':
             body = self._read_json()
             if _state is not None:
@@ -81,6 +83,24 @@ class _Handler(BaseHTTPRequestHandler):
         else:
             self.send_response(404); self.end_headers()
 
+    def _goto(self, body):
+        """A click on the SLAM map picture: its point becomes the navigation goal."""
+        slam = _state.slam if _state is not None else None
+        try:
+            column, row = float(body['column']), float(body['row'])
+            view = tuple(float(value) for value in body['view'])
+        except (KeyError, TypeError, ValueError):
+            self._send(400, 'application/json', b'{"ok": false, "error": "column, row, view"}')
+            return
+        if slam is None or not slam.has_map or len(view) != 3:
+            self._send(409, 'application/json', b'{"ok": false, "error": "no map yet"}')
+            return
+        x, y = slam.picture_to_world(column, row, view)
+        _state.nav_goal = (x, y, None)       # the goal first: the controller reads it at once
+        _set_mode('goto')
+        print(f"[HTTP] /api/goto x={x:+.2f} y={y:+.2f} m", flush=True)
+        self._send_json({'ok': True, 'x': x, 'y': y})
+
     # ── helpers ──
     def _read_json(self):
         try:
@@ -89,10 +109,12 @@ class _Handler(BaseHTTPRequestHandler):
         except Exception:
             return {}
 
-    def _send(self, code, ctype, body):
+    def _send(self, code, ctype, body, headers=None):
         self.send_response(code)
         self.send_header('Content-Type', ctype)
         self.send_header('Content-Length', len(body))
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.send_header('Access-Control-Allow-Origin', '*')
         self.end_headers()
         self.wfile.write(body)
@@ -131,18 +153,26 @@ class _Handler(BaseHTTPRequestHandler):
                 'manual_cmd':   s.manual_cmd,
                 'follow_target': s.follow_target,
                 'labels':       _COCO_LABELS,
+                'nav_status':   s.nav_status,
+                'nav_goal':     None if s.nav_goal is None else list(s.nav_goal[:2]),
+                'nav_path':     s.nav_path,
+                'nav_plan_ms':  s.nav_plan_secs * 1000,
             }
         self._send_json(data)
 
     def _serve_slam_map(self):
-        """The SLAM map with the robot and its trail (LidarSlam.map_image), as PNG."""
+        """The SLAM map with the robot, its trail, the planned path and the
+        goal (LidarSlam.map_view_image), as PNG. The X-Map-View header tells
+        where the picture was cut from the map: the page sends it back with
+        a click (/api/goto)."""
         slam = _state.slam if _state is not None else None
         if slam is None or not slam.trail:
             self.send_response(404); self.end_headers()
             return
+        image, view = slam.map_view_image(path=_state.nav_path, goal=_nav_goal_point(_state))
         picture = io.BytesIO()
-        slam.map_image().save(picture, format='PNG')
-        self._send(200, 'image/png', picture.getvalue())
+        image.save(picture, format='PNG')
+        self._send(200, 'image/png', picture.getvalue(), {'X-Map-View': json.dumps(view)})
 
     def _serve_mjpeg(self):
         self.send_response(200)
@@ -166,6 +196,20 @@ class _Handler(BaseHTTPRequestHandler):
                 time.sleep(0.05)
         except (BrokenPipeError, ConnectionResetError):
             pass
+
+
+def _set_mode(mode):
+    _state.mode = mode
+    # release manual command when leaving manual mode
+    if mode != 'manual':
+        _state.manual_cmd = {'fwd': 0.0, 'turn': 0.0,
+                             'speed': _state.manual_cmd.get('speed', 30)}
+
+
+def _nav_goal_point(state):
+    """(x, y) of the navigation goal, None without one."""
+    goal = state.nav_goal
+    return None if goal is None else (goal[0], goal[1])
 
 
 def start(state, port=PORT):
@@ -243,6 +287,7 @@ _HTML = """<!DOCTYPE html>
   <label><input type="radio" name="mode" value="manual" checked>Manual</label>
   <label><input type="radio" name="mode" value="follow">Follow Object</label>
   <label><input type="radio" name="mode" value="home">Go Home</label>
+  <label><input type="radio" name="mode" value="goto">Go To</label>
   <button id="stopBtn" onclick="stopRobot()">&#9632; STOP ROBOT</button>
 </div>
 
@@ -276,7 +321,12 @@ _HTML = """<!DOCTYPE html>
   <!-- Home -->
   <div id="panel-home" style="display:none">
     <h3>GO HOME</h3>
-    <div id="homeStatus">Returning to (0,0)...</div>
+    <div>Returning to (0,0) &mdash; <span id="homeStatus" class="val">--</span></div>
+  </div>
+  <!-- Go To -->
+  <div id="panel-goto" style="display:none">
+    <h3>GO TO &mdash; click a point on the SLAM map</h3>
+    <div>Status: <span id="gotoStatus" class="val">--</span></div>
   </div>
 </div>
 
@@ -290,8 +340,8 @@ _HTML = """<!DOCTYPE html>
     <canvas id="map" width="360" height="360"></canvas>
   </div>
   <div>
-    <div class="panel-label">SLAM MAP &mdash; start facing up, trail red, robot green (1 s)</div>
-    <img id="slamMap" alt="no SLAM map yet" style="display:block;max-width:500px;max-height:500px;border:1px solid #1a3a1a">
+    <div class="panel-label">SLAM MAP &mdash; click: go there &mdash; trail red, robot green, path blue, goal yellow</div>
+    <img id="slamMap" alt="no SLAM map yet" style="display:block;max-width:500px;max-height:500px;border:1px solid #1a3a1a;cursor:crosshair">
   </div>
   <div>
     <div class="panel-label">CAMERA &mdash; 320&times;320 (scaled 500&times;500)</div>
@@ -470,7 +520,7 @@ async function stopRobot() {
 // ── Mode switching ────────────────────────────────────────────────────────────
 let currentMode = 'manual';
 function showPanel(mode) {
-  ['manual','follow','home'].forEach(m => {
+  ['manual','follow','home','goto'].forEach(m => {
     document.getElementById('panel-'+m).style.display = (m === mode) ? '' : 'none';
   });
 }
@@ -634,6 +684,11 @@ async function update() {
       `Room: front <span class="val">${cm(d.front_clearance)}</span> `+
       `rear <span class="val">${cm(d.rear_clearance)}</span>${blockedText}`;
 
+    const navText = (d.nav_status ?? '--') +
+      (d.nav_path ? ` (${d.nav_path.length} waypoints, planned in ${d.nav_plan_ms.toFixed(0)} ms)` : '');
+    document.getElementById('homeStatus').textContent = navText;
+    document.getElementById('gotoStatus').textContent = navText;
+
     if (d.running === false) {
       const b = document.getElementById('stopBtn'); b.disabled = true; b.textContent = '■ STOPPED';
     }
@@ -642,9 +697,45 @@ async function update() {
 showPanel('manual');
 setInterval(update, 100);
 update();
-// SLAM map: a new picture every second (?t= defeats the browser cache)
+// SLAM map: a new picture every second (?t= defeats the browser cache).
+// Each picture comes with its view (X-Map-View: where it was cut from the
+// map), kept with the picture on display: a click is turned into x, y with
+// the view of the picture clicked on, not of the next one.
 const slamMap = document.getElementById('slamMap');
-setInterval(() => { slamMap.src = '/api/slam_map.png?t=' + Date.now(); }, 1000);
+let slamMapView = null;
+async function refreshSlamMap() {
+  try {
+    const response = await fetch('/api/slam_map.png?t=' + Date.now());
+    if (!response.ok) return;
+    const view = JSON.parse(response.headers.get('X-Map-View'));
+    const url = URL.createObjectURL(await response.blob());
+    slamMap.onload = () => {
+      const previous = slamMap.dataset.url;
+      if (previous) URL.revokeObjectURL(previous);
+      slamMap.dataset.url = url;
+      slamMapView = view;
+    };
+    slamMap.src = url;
+  } catch(e) {}
+}
+setInterval(refreshSlamMap, 1000);
+refreshSlamMap();
+slamMap.addEventListener('click', async e => {
+  if (!slamMapView) return;
+  const box = slamMap.getBoundingClientRect();
+  const column = (e.clientX - box.left) * slamMap.naturalWidth / box.width;
+  const row = (e.clientY - box.top) * slamMap.naturalHeight / box.height;
+  try {
+    const response = await fetch('/api/goto', {method:'POST', headers:{'Content-Type':'application/json'},
+                                               body: JSON.stringify({column, row, view: slamMapView})});
+    if (response.ok) {
+      currentMode = 'goto';
+      document.querySelector('input[name=mode][value=goto]').checked = true;
+      showPanel('goto');
+      keys = {up:false,down:false,left:false,right:false}; updateArrowsUI();
+    }
+  } catch(e) {}
+});
 </script>
 </body>
 </html>"""
